@@ -656,7 +656,6 @@ static int _file_remove_tree(const char *path, int *removed, int *kept, int *mou
   *removed = t.removed; *kept = t.kept; *mounts = t.mounts; *first = t.first;
   return 0;
 }
-#endif
 /* chown(2) (keyword: chown): 0, or the failure. A flag of 0 leaves that
    id as it is (chown's (uid_t)-1, which the caller never writes as a
    number), else the id given is set. The path's symlink is followed. */
@@ -665,6 +664,7 @@ static int _file_chown(const char *path, int set_owner, int owner, int set_group
   gid_t g = set_group ? (gid_t)group : (gid_t)-1;
   return chown(path, u, g) == 0 ? 0 : _file_failed(errno);
 }
+#endif
 %}
 end
 
