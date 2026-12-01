@@ -1,0 +1,10 @@
+[package]
+name = "readat"
+kind = "bin"
+unsafe = true
+
+[dependencies]
+"arith" = ""
+"array" = ""
+"result" = ""
+"file" = ""
