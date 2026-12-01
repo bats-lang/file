@@ -181,3 +181,46 @@ says so; old NFS before version 3 does not). `tests/dynamic/createnew` (valgrind
 target is not made; a missing parent is `CreateNewFailed(NotFound)`; a file made `ReadOnly` refuses a write
 with `BadDescriptor`. Rejected in `tests/static/reject` (`create-new-fd-left-open`,
 `create-new-exists-left-out`, `create-new-mode-past-bits`), with `accept/create-new-use` as the control.
+
+## Positional read at a 64-bit offset (keyword: read-at, bats-lang/file#116)
+
+`file_read_at(f, buf, len, high, low)` is pread(2) (for quire#1194's ring, which reads
+`/proc/<pid>/mem`, where the offset is an address of the process): at most `len` bytes of `f` from the
+offset `high * 2^31 + low` into `buf[0, k)`, answered by `read_at_outcome(n)`, a linear datatype matched
+with `case+`: `ReadAtSome(k)` (`0 < k <= n`; a short read, as read(2)'s, is not the end),
+`ReadAtEnd` (a read of no byte: the offset is at or past the end) and `ReadAtFailed(io_error)`, decoded
+once by `_io_error` (`BadDescriptor` for a write-only descriptor, `IsADirectory`, and for a descriptor
+that cannot seek, `ReadAtFailed`). The position of `f` is not used and not moved. New beside the old:
+`file_read`, `file_open`, `fd_copy` and the content reader are unchanged and nothing is deprecated.
+
+**The offset (decided by research; the package had no 64-bit offset).** Every offset and size here is an
+`int`: `_file_seek` takes an int, `content_reader_open_range`'s `start` is an int, and a size past an int is
+`FileTooLarge`. arith has no 64-bit type (its `word32` is a C `unsigned`, halves in the type), and the
+solver is 32-bit, so no statement may name a number past 2^31. So the offset is two halves, each
+`{h:nat | h <= 2147483647}` in the type (no runtime check): `high * 2^31 + low`, which covers every
+offset below 2^62. The C builds it in a `long long` (never an int) and passes an `off_t`. Why 2^62 and
+why halves of 31 bits: an int is signed, so a half of 32 bits does not fit it; the user addresses of
+a 64-bit process are below 2^47 (x86-64 4-level paging), 2^56 (5-level, ARMv8 LVA) and so below 2^62,
+and `off_t` is non-negative (below 2^63) for pread. A platform whose `off_t` is under 64 bits is refused
+at compile time (`_file_off_t_is_64_bits`, an array type of size -1), not read wrongly. POSIX pread(2):
+"the file offset is not changed", EINTR is retried here (an interrupted pread read nothing, as for
+`_file_create_new`). Rust's `FileExt::read_at(buf, offset: u64)` and Go's `File.ReadAt(b, off int64)` take
+the offset whole; here no type holds it, so two halves.
+
+Added to the unsafe C block only: `_file_read_at`. Trusted, as for the other primitives: that the C returns
+what pread(2) answers, and that the kernel reads at the offset given. Not tested here: `/proc/<pid>/mem`
+itself (Linux only, it needs a process and an address of it, and no test of this package has one);
+what is tested is the positional read of regular files, which is the same call. A caller on
+`/proc/<pid>/mem` needs the permission ptrace gives (`PermissionDenied`, `ReadAtFailed`), and a read of an
+address that is not mapped answers `ReadAtFailed` (EIO, `Unrecognized` or the platform's own).
+
+Tests: `tests/dynamic/readat` (valgrind, `no-leaks`) in a `mkdtemp` directory: a ten-byte file read inside,
+across the end, at the end and past it, with a high half (an offset kept in an int, or its high half
+dropped, reads the first bytes instead of the end); the position of the descriptor unmoved by positional
+reads; a sparse file with bytes at 2^31 - 1, 2^31, 2^32 and 3 * 2^31 + 5 read through their halves (the
+one C of the test, `far_make`, writes them: this package has no write at an offset); a write-only
+descriptor (`BadDescriptor`) and a directory (`IsADirectory`). Failure classes shown by injection in the pull
+request: the high half dropped, shift 32, shift 30, the offset cut to an int, `read` for `pread`, the end
+answered as a failure. Rejected in `tests/static/reject` (`read-at-end-left-out`,
+`read-at-half-past-bits`, `read-at-count-index-past-buffer`, `read-at-length-past-buffer`), with
+`accept/read-at-use` as the control.
