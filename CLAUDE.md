@@ -119,3 +119,27 @@ build without the refusal cannot delete a real file (the pull request says how).
 tested: a bind mount on the same device (not detected, as above). Rejected in `tests/static/reject` (`remove-empty-path`, `temp-directory-small-buffer`,
 `read-link-index-past-buffer`, `make-directories-mode-past-bits`, `remove-tree-left-some-left-out`,
 `rename-outcome-dropped`), with `accept/remove-rename-use` as the control.
+
+## Exclusive create (keyword: create-new, bats-lang/file#111)
+
+`file_create_new(path, path_len, access, mode)` is open(2) with `O_CREAT | O_EXCL` (a lock file, for
+quire#1194's ring): it makes the file and opens it for `access` only when no name is at path, the check and
+the making being one step of the kernel, so of many processes that try one path exactly one is answered
+`CreatedNew(fd)` (the open descriptor, linear, so it must be closed). `CreateNewExists` is any name already
+there, a directory and a dangling symlink included (`O_EXCL` follows no link, so a link's target is never
+made through it); `CreateNewFailed(io_error)` is every other failure, decoded once by `_io_error`, whose
+`AlreadyExists` is the only one turned into `CreateNewExists`. The mode is `{m:nat | m <= 4095}`, as
+`file_make_directories`'s. New beside the old: `file_open` and `opening` are unchanged, nothing is
+deprecated. Research: Rust's `OpenOptions::create_new` (`O_CREAT | O_EXCL`, "no file is allowed to exist at
+the target location, also no (dangling) symlink"), Go's `os.O_EXCL`, POSIX open(2) ("If O_CREAT and O_EXCL
+are set, open() shall fail if the file exists ... the check ... and the creation ... shall be atomic", and
+"If O_EXCL and O_CREAT are set, and path names a symbolic link, open() shall fail with [EEXIST]").
+
+Added to the unsafe C block: `_file_create_new` (the open, EINTR retried: an interrupted open made nothing).
+Trusted, as for the other primitives: that the kernel makes the check and the creation one step (POSIX
+says so; old NFS before version 3 does not). `tests/dynamic/createnew` (valgrind, `no-leaks`) runs it in a
+`mkdtemp` directory: a missing name made with mode 0600, written and closed; the same name again is
+`CreateNewExists` and not emptied; a directory and a dangling symlink are `CreateNewExists` and the link's
+target is not made; a missing parent is `CreateNewFailed(NotFound)`; a file made `ReadOnly` refuses a write
+with `BadDescriptor`. Rejected in `tests/static/reject` (`create-new-fd-left-open`,
+`create-new-exists-left-out`, `create-new-mode-past-bits`), with `accept/create-new-use` as the control.
