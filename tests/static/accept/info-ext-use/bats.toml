@@ -1,0 +1,8 @@
+[package]
+name = "info-ext-use"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
