@@ -1,0 +1,8 @@
+[package]
+name = "create-new-use"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""

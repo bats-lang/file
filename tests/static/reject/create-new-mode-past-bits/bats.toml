@@ -1,0 +1,8 @@
+[package]
+name = "create-new-mode-past-bits"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
