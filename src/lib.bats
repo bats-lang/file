@@ -149,6 +149,19 @@ static int _file_stat_size(const char *path) {
 static int _file_seek(int fd, int off) {
   return lseek(fd, (off_t)off, SEEK_SET) < 0 ? _file_failed(errno) : 0;
 }
+/* pread(2) at the 64-bit offset high * 2^31 + low (keyword: read-at): the
+   bytes read (0 at the end of the file), or the failure. EINTR is retried:
+   an interrupted pread read nothing. The offset is built in a 64-bit
+   integer, never an int; off_t must be 64 bits (a build where it is not is
+   refused here, at compile time). The position of fd is not used or moved. */
+typedef char _file_off_t_is_64_bits[sizeof(off_t) >= 8 ? 1 : -1];
+static int _file_read_at(int fd, void *buf, int len, int high, int low) {
+  off_t off = (off_t)(((long long)high << 31) | (long long)low);
+  ssize_t n;
+  do n = pread(fd, buf, (size_t)len, off);
+  while (n < 0 && errno == EINTR);
+  return n >= 0 ? (int)n : _file_failed(errno);
+}
 static int _file_fd_size(int fd) {
   struct stat st;
   if (fstat(fd, &st) != 0) return _file_failed(errno);
@@ -660,6 +673,26 @@ end
    the copy starts (fd_size), to dst; the number copied (less when src
    ends early), or why a read or write failed. *)
 #pub fn fd_copy(src: !fd, dst: !fd): $R.result([c:nat] int c, io_error)
+
+(* How a positional read ended (keyword: read-at) *)
+#pub datavtype read_at_outcome(n: int) =
+  | {k:pos | k <= n} ReadAtSome(n) of (int k)   (* buf[0, k) is the file's bytes from the offset *)
+  | ReadAtEnd(n) of ()                          (* the offset is at or past the end of the file: no byte *)
+  | ReadAtFailed(n) of (io_error)
+
+(* pread(2): at most len bytes of f from the offset high * 2^31 + low
+   (each half under 2^31, so the offset is under 2^62 and no int holds it),
+   into buf[0, k), k at most len as read(2) (a short read is not the end:
+   ReadAtEnd is only a read of no byte). The position of f is not used and
+   not moved, so reads at different offsets of one descriptor do not
+   disturb each other. It is the read of a file that is not a stream: a
+   regular file, a block device, and /proc/<pid>/mem on Linux (where the
+   offset is the address read in the process). A descriptor that cannot
+   seek (a pipe, a socket) answers ReadAtFailed. *)
+#pub fn file_read_at
+  {l:agz}{n:pos}{o:addr}{high,low:nat | high <= 2147483647; low <= 2147483647}
+  (f: !fd, buf: !$A.arrx(byte, l, n, o), len: int n, high: int high, low: int low)
+  : read_at_outcome(n)
 
 (* ============================================================
    Advisory locks
@@ -1233,6 +1266,17 @@ implement file_write {lb}{n} (f, buf, len) = let
 in
   if r >= 0 then $R.ok(r)
   else $R.err(_io_error(r))
+end
+
+implement file_read_at {l}{n}{o}{high,low} (f, buf, len, high, low) = let
+  val+ @fd_mk(rawfd) = f
+  val r = $UNSAFE begin $extfcall([k:int | k <= n] int k, "_file_read_at", rawfd,
+    $UNSAFE.castvwtp1{ptr}(buf), len, high, low) end
+  prval () = fold@(f)
+in
+  if r > 0 then ReadAtSome(r)
+  else if r = 0 then ReadAtEnd()
+  else ReadAtFailed(_io_error(r))
 end
 
 implement file_close(f) = let

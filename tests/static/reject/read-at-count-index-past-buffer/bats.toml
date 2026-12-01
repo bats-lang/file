@@ -1,0 +1,8 @@
+[package]
+name = "read-at-count-index-past-buffer"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
