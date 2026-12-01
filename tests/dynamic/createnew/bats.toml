@@ -1,0 +1,9 @@
+[package]
+name = "createnew"
+kind = "bin"
+
+[dependencies]
+"arith" = ""
+"array" = ""
+"result" = ""
+"file" = ""

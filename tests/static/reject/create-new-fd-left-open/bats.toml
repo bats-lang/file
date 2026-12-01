@@ -1,0 +1,8 @@
+[package]
+name = "create-new-fd-left-open"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
