@@ -121,6 +121,22 @@ static int _file_write(int fd, const void *buf, int len) {
   }
   return total;
 }
+/* write-outcome (#60): writes as _file_write does, but answers what went:
+   len (all), the bytes before a write that failed or wrote nothing (the
+   next write reports the failure, as _file_read does), 0 when none went
+   and no write failed (len 0, or a write of 0), or -errno when the first
+   write failed. EINTR is retried. */
+static int _file_write_some(int fd, const void *buf, int len) {
+  int total = 0;
+  while (total < len) {
+    int n = (int)write(fd, (const char *)buf + total, (unsigned int)(len - total));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return total > 0 ? total : _file_failed(errno);
+    if (n == 0) break;
+    total += n;
+  }
+  return total;
+}
 static int _file_close(int fd) {
   return close(fd) == 0 ? 0 : _file_failed(errno);
 }
@@ -613,9 +629,27 @@ end
 
 (* Writes all n bytes of buf, retrying short writes (as Rust's
    write_all), or fails with why the write that failed did. *)
+(* Deprecated, write-outcome: file_write_outcome is beside it; removed by #121 *)
 #pub fn file_write
   {lb:agz}{n:pos}
   (f: !fd, buf: !$A.borrow(byte, lb, n), len: int n): $R.result(int n, io_error)
+
+(* What a write of `wanted` bytes did (keyword: write-outcome, #60): all
+   of them; some, then a write that failed or wrote nothing (the next write
+   reports the failure); none and no failure (a zero-length request, or a
+   write of 0); or none, because the first write failed, with why. Linear,
+   so a caller matches it with case+ and cannot drop it. *)
+#pub datavtype write_outcome(int) =
+  | {n:pos} FullWrite(n) of (int n)
+  | {w,n:pos | w < n} PartialWrite(n) of (int w, int n)
+  | {n:nat} EmptyWrite(n)
+  | {n:nat} FailedWrite(n) of (io_error)
+
+(* write-outcome (#60): writes the n bytes of buf, retrying short writes
+   and EINTR, as file_write; answers what went, as write_outcome says *)
+#pub fn file_write_outcome
+  {lb:agz}{n:nat}
+  (f: !fd, buf: !$A.borrow(byte, lb, n), len: int n): write_outcome(n)
 
 #pub fn file_close(f: fd): $R.result(int, io_error)
 
@@ -920,16 +954,35 @@ end
 (* Deprecated, content-io: removed by #80 *)
 #pub fn buf_writer_create(f: fd): buf_writer
 
-(* Deprecated, content-io: removed by #80 *)
+(* Deprecated, content-io: removed by #80; write-outcome: removed by #121 *)
 #pub fn buf_write
   {lb:agz}{n:pos}
   (w: !buf_writer, data: !$A.borrow(byte, lb, n), len: int n): $R.result(int, io_error)
 
-(* Deprecated, content-io: removed by #80 *)
+(* Deprecated, content-io: removed by #80; write-outcome: removed by #121 *)
 #pub fn buf_write_byte(w: !buf_writer, b: int): $R.result(int, io_error)
 
-(* Deprecated, content-io: removed by #80 *)
+(* Deprecated, content-io: removed by #80; write-outcome: removed by #121 *)
 #pub fn buf_flush(w: !buf_writer): $R.result(int, io_error)
+
+(* write-outcome (#60): the bytes of data the writer took (into its buffer
+   or the file). A buffer write that went in part keeps the rest pending,
+   so no byte is lost; one that failed or wrote nothing stops the call,
+   with what was taken before it (PartialWrite), or as it ended when
+   nothing was. Deprecated with buf_writer, content-io: removed by #80 *)
+#pub fn buf_write_outcome
+  {lb:agz}{n:pos}
+  (w: !buf_writer, data: !$A.borrow(byte, lb, n), len: int n): write_outcome(n)
+
+(* write-outcome (#60): FullWrite(1) when the writer took the byte; when
+   the buffer it fills is not written, the byte is not taken. Deprecated
+   with buf_writer, content-io: removed by #80 *)
+#pub fn buf_write_byte_outcome(w: !buf_writer, b: int): write_outcome(1)
+
+(* write-outcome (#60): writes the pending bytes, p of them; what was not
+   written stays pending. EmptyWrite when none were pending. Deprecated
+   with buf_writer, content-io: removed by #80 *)
+#pub fn buf_flush_outcome(w: !buf_writer): [p:nat] write_outcome(p)
 
 (* Deprecated, buffered-writer close (#61): drops the flush error; removed by #74 *)
 #pub fn buf_writer_close(w: buf_writer): $R.result(int, io_error)
@@ -1194,6 +1247,21 @@ in
   if r >= 0 then $R.ok(r)
   else $R.err(_io_error(r))
 end
+
+(* write-outcome: what _file_write_some answered for a write of n bytes, as
+   a write_outcome: the one place the count is read *)
+fn _write_outcome_of {n:nat} (r: [k:int | k <= n] int k, n: int n): write_outcome(n) =
+  if r < 0 then FailedWrite(_io_error(r))
+  else if r = 0 then EmptyWrite()
+  else if r < n then PartialWrite(r, n)
+  else FullWrite(n)
+
+implement file_write_outcome {lb}{n} (f, buf, len) = let
+  val+ @fd_mk(rawfd) = f
+  val r = $UNSAFE begin $extfcall([k:int | k <= n] int k, "_file_write_some", rawfd,
+    $UNSAFE.castvwtp1{ptr}(buf), len) end
+  prval () = fold@(f)
+in _write_outcome_of(r, len) end
 
 implement file_close(f) = let
   val+ ~fd_mk(rawfd) = f
@@ -1752,6 +1820,140 @@ in
     | ~$R.err(e) => $R.err(e)
   end
 end
+
+(* write-outcome: buf[0, c) written to f by _file_write_some: what went *)
+fn _write_prefix_some {lb:agz}{c:pos | c <= BUF_SIZE}
+  (f: !fd, buf: $A.arr(byte, lb, BUF_SIZE), c: int c)
+  : @($A.arr(byte, lb, BUF_SIZE), [k:int | k <= c] int k) = let
+  val @(fz, bv) = $A.freeze<byte>(buf)
+  val+ @fd_mk(rawfd) = f
+  val written = $UNSAFE begin $extfcall([k:int | k <= c] int k, "_file_write_some", rawfd,
+    $UNSAFE.castvwtp1{ptr}(bv), c) end
+  prval () = fold@(f)
+  val () = $A.drop<byte>(fz, bv)
+in @($A.thaw<byte>(fz), written) end
+
+(* write-outcome: buf[0, p - w) := buf[w, p), the bytes a write left *)
+fun _shift_down {lb:agz}{w,p:pos | w < p; p <= BUF_SIZE}{i:nat | i <= p - w} .<p - w - i>.
+  (buf: !$A.arr(byte, lb, BUF_SIZE), w: int w, p: int p, i: int i): void =
+  if i >= p - w then ()
+  else let
+    val () = $A.set<byte>(buf, i, $A.get<byte>(buf, w + i))
+  in _shift_down(buf, w, p, i + 1) end
+
+(* write-outcome: buf[p, p + c) := src[s, s + c) *)
+fun _copy_span {ld,ls:agz}{n:pos}{p,s,c:nat | p + c <= BUF_SIZE; s + c <= n}{i:nat | i <= c} .<c - i>.
+  (dst: !$A.arr(byte, ld, BUF_SIZE), src: !$A.borrow(byte, ls, n),
+   p: int p, s: int s, c: int c, i: int i): void =
+  if i >= c then ()
+  else let
+    val () = $A.set<byte>(dst, p + i, $A.read<byte>(src, s + i))
+  in _copy_span(dst, src, p, s, c, i + 1) end
+
+(* write-outcome: the outcomes that hold no count, at the count wanted *)
+fn _empty_write {n:nat} (n: int n): write_outcome(n) = EmptyWrite()
+fn _failed_write {n:nat} (n: int n, e: io_error): write_outcome(n) = FailedWrite(e)
+
+implement buf_flush_outcome(w) = let
+  val+ @buf_writer_mk(f, buf, pos) = w
+  val p = pos
+in
+  if p <= 0 then let
+    prval () = fold@(w)
+  in _empty_write(0) end
+  else let
+    val @(buf2, r) = _write_prefix_some(f, buf, p)
+    val () = buf := buf2
+  in
+    if r < 0 then let
+      prval () = fold@(w)
+    in _failed_write(p, _io_error(r)) end
+    else if r = 0 then let
+      prval () = fold@(w)
+    in _empty_write(p) end
+    else if r < p then let
+      val () = _shift_down(buf, r, p, 0)
+      val () = pos := p - r
+      prval () = fold@(w)
+    in PartialWrite(r, p) end
+    else let
+      val () = pos := 0
+      prval () = fold@(w)
+    in FullWrite(p) end
+  end
+end
+
+(* The byte is stored at pos; a buffer it fills is written, and when none
+   of it went, pos is left as it was, so the byte is not taken. *)
+implement buf_write_byte_outcome(w, b) = let
+  val+ @buf_writer_mk(f, buf, pos) = w
+  val () = $A.set<byte>(buf, pos, $A.int2byte($AR.low_byte(b)))
+  val np = pos + 1
+in
+  if np < 4096 then let
+    val () = pos := np
+    prval () = fold@(w)
+  in FullWrite(1) end
+  else let
+    val @(buf2, r) = _write_prefix_some(f, buf, 4096)
+    val () = buf := buf2
+  in
+    if r < 0 then let
+      prval () = fold@(w)
+    in FailedWrite(_io_error(r)) end
+    else if r = 0 then let
+      prval () = fold@(w)
+    in EmptyWrite() end
+    else if r < 4096 then let
+      val () = _shift_down(buf, r, 4096, 0)
+      val () = pos := 4096 - r
+      prval () = fold@(w)
+    in FullWrite(1) end
+    else let
+      val () = pos := 0
+      prval () = fold@(w)
+    in FullWrite(1) end
+  end
+end
+
+(* data[k, n) into the writer: what fits goes into the buffer; a buffer it
+   fills is written, and the call goes on while some of it went *)
+fun _buf_write_from {lb:agz}{n:pos}{k:nat | k < n} .<n - k>.
+  (w: !buf_writer, data: !$A.borrow(byte, lb, n), len: int n, k: int k): write_outcome(n) = let
+  val+ @buf_writer_mk(f, buf, pos) = w
+  val rem = len - k
+  val room = 4096 - pos
+in
+  if rem < room then let
+    val () = _copy_span(buf, data, pos, k, rem, 0)
+    val () = pos := pos + rem
+    prval () = fold@(w)
+  in FullWrite(len) end
+  else let
+    val () = _copy_span(buf, data, pos, k, room, 0)
+    val @(buf2, r) = _write_prefix_some(f, buf, 4096)
+    val () = buf := buf2
+  in
+    if r <= 0 then let
+      prval () = fold@(w)
+    in
+      if k > 0 then PartialWrite(k, len)
+      else if r < 0 then FailedWrite(_io_error(r))
+      else EmptyWrite()
+    end
+    else let
+      val () = (if r < 4096 then _shift_down(buf, r, 4096, 0))
+      val () = pos := 4096 - r
+      prval () = fold@(w)
+      val k2 = k + room
+    in
+      if k2 >= len then FullWrite(len)
+      else _buf_write_from(w, data, len, k2)
+    end
+  end
+end
+
+implement buf_write_outcome {lb}{n} (w, data, len) = _buf_write_from(w, data, len, 0)
 
 (* Flush, then close: the flush's answer and the close's, both kept *)
 fn _buf_close_both(w: buf_writer)

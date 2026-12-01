@@ -119,3 +119,50 @@ build without the refusal cannot delete a real file (the pull request says how).
 tested: a bind mount on the same device (not detected, as above). Rejected in `tests/static/reject` (`remove-empty-path`, `temp-directory-small-buffer`,
 `read-link-index-past-buffer`, `make-directories-mode-past-bits`, `remove-tree-left-some-left-out`,
 `rename-outcome-dropped`), with `accept/remove-rename-use` as the control.
+
+## A write answers a write_outcome (keyword: write-outcome, #60)
+
+The owner's ruling on #60 (from bats#359, a cut-short C file accepted after a failed
+write): a write answers an algebraic type, not a count. `write_outcome(wanted)` is linear
+(a `datavtype`, so a result dropped unread is a type error) and has four constructors:
+`FullWrite(n)` (n is what was wanted), `PartialWrite(written, wanted)` (`0 < written <
+wanted` in the type), `EmptyWrite` (none went and no write failed: a zero-length request, or
+a write(2) of 0) and `FailedWrite(e)` (the first write failed). The errno is the `io_error`
+datatype the package already decodes once (`_io_error`), and its words are `io_error_text`:
+the ruling's strerror is optional, and keeping C's text would make the outcome own a buffer.
+
+New forms beside the count forms (the overlap rule): `file_write_outcome` (beside
+`file_write`; it takes `n:nat`, so a zero-length request is `EmptyWrite` with no call),
+`buf_write_outcome`, `buf_write_byte_outcome` and `buf_flush_outcome` (beside `buf_write`,
+`buf_write_byte` and `buf_flush`). The count forms are deprecated by a one-line comment and
+removed by #121; the `buf_writer` and all its functions, the new ones too, by #80 (content-io).
+`fd_copy` keeps its count: it is how many bytes the source gave, and its writes fail as
+`io_error`. The content writer's writes already answer datatypes (content-io).
+
+What a write does, from what comparable APIs do: POSIX write(2) may write fewer bytes than
+asked with no error (a signal, a full disk or pipe after some bytes) and the next write
+reports the failure; Rust's `Write::write` answers `Ok(n)` with n possibly short or 0, and
+`write_all` retries until all went (`ErrorKind::WriteZero` for a write of 0); Go's
+`io.Writer` must return an error with a short count. Here the retry of `file_write` is kept
+(short writes and EINTR, `_file_write_some`), so `PartialWrite` is the bytes that went before
+a write that failed or wrote nothing, and the failure is reported by the next write, as
+`_file_read` already does for a read. The buffered forms answer the bytes of the call the
+writer took (into its buffer or the file): a buffer write that went in part keeps the rest
+pending (moved to the front, `_shift_down`), so no byte is lost, as the old forms lost the
+buffer on any failure; a buffer write that failed or wrote nothing ends the call with what
+was taken before it; the byte that fills the buffer is not taken when none of it went.
+
+Tests: `tests/dynamic/writeoutcome` (valgrind) reaches every constructor: a healthy file, a
+zero-length request and an empty buffer, a read-only descriptor (`BadDescriptor`),
+`/dev/full` where it exists (`StorageFull`, else it prints `SKIP /dev/full`), and the file
+size limit its `ulimit-f` file sets (16 of the shell's blocks, 512 or 1024 bytes), under
+which a write of 65536 bytes is `PartialWrite` and the next `FailedWrite(FileTooLarge)`; the
+pending bytes of a partial buffer write reach the file, in order, once the file (opened to
+append) is emptied by another open; it calls the four count forms. `tests/dynamic/run.sh`
+runs a test that has a `ulimit-f` file under `ulimit -S -f` with SIGXFSZ ignored, so a write
+past the limit fails with EFBIG instead of killing the test (bats's `tests/full-disk` does
+the same). Avenue exhausted for that shell: neither this package nor process has setrlimit
+or a signal disposition, and this package does not gain C for a test (array's CLAUDE.md, the
+`ulimit-v` file of its run.sh). Rejected in `tests/static/reject`: `write-outcome-dropped`,
+`write-outcome-partial-left-out` and `write-outcome-partial-of-all` (accepted when the
+`written < wanted` guard is dropped), with `accept/write-outcome-use` as the control.

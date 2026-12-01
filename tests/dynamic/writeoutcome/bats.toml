@@ -1,0 +1,10 @@
+[package]
+name = "writeoutcome"
+kind = "bin"
+
+[dependencies]
+"arith" = ""
+"array" = ""
+"result" = ""
+"str" = ""
+"file" = ""

@@ -1,0 +1,8 @@
+[package]
+name = "write-outcome-partial-left-out"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""

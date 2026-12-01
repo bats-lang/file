@@ -7,7 +7,9 @@
 # If the package has an `expected` file, the binary's output must match
 # it exactly. If it has a `no-leaks` file, it runs under valgrind, which
 # must find no block definitely or indirectly lost (there is no GC: a
-# cell nothing frees is lost for good).
+# cell nothing frees is lost for good). If it has a `ulimit-f` file, the
+# binary runs with that file size limit (ulimit -f, in the shell's blocks)
+# and SIGXFSZ ignored, so a write past it fails with EFBIG (write-outcome).
 #
 # usage: tests/dynamic/run.sh <repository-dir>   (bats must be on PATH)
 set -eu
@@ -43,7 +45,7 @@ for d in "$ROOT"/tests/dynamic/*/; do
   # --dev: the checkout uploads as a dev version, which bats lock skips
   # without it (as the Rust bats does).
   if (cd "$w" && bats lock --dev --repository "$TMP/repo" && bats build --only debug --only native --repository "$TMP/repo") > "$TMP/$n.log" 2>&1 \
-     && (cd "$w" && $LIMIT $RUN "./dist/debug/$n") > "$TMP/$n.out" 2>&1 \
+     && (cd "$w" && { [ ! -f "$d/ulimit-f" ] || { trap '' XFSZ; ulimit -S -f "$(cat "$d/ulimit-f")"; }; } && $LIMIT $RUN "./dist/debug/$n") > "$TMP/$n.out" 2>&1 \
      && { [ ! -f "$d/expected" ] || diff -u "$d/expected" "$TMP/$n.out"; }; then
     echo "ok   $n"
   else
