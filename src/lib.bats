@@ -656,6 +656,14 @@ static int _file_remove_tree(const char *path, int *removed, int *kept, int *mou
   *removed = t.removed; *kept = t.kept; *mounts = t.mounts; *first = t.first;
   return 0;
 }
+/* chown(2) (keyword: chown): 0, or the failure. A flag of 0 leaves that
+   id as it is (chown's (uid_t)-1, which the caller never writes as a
+   number), else the id given is set. The path's symlink is followed. */
+static int _file_chown(const char *path, int set_owner, int owner, int set_group, int group) {
+  uid_t u = set_owner ? (uid_t)owner : (uid_t)-1;
+  gid_t g = set_group ? (gid_t)group : (gid_t)-1;
+  return chown(path, u, g) == 0 ? 0 : _file_failed(errno);
+}
 #endif
 %}
 end
@@ -1062,6 +1070,30 @@ end
 #pub fn file_info_ext
   {lb:agz}{n:pos | n < 1048576}
   (path: !$A.borrow(byte, lb, n), path_len: int n): file_info_ext_outcome
+
+(* An id (a user's or a group's) for chown to set, or to leave as it is
+   (keyword: chown): what chown(2) writes as -1 is KeepId, not a number.
+   Linear, as every constructor with data is here: file_chown consumes it. *)
+#pub datavtype id_change =
+  | KeepId
+  | {u:nat | u <= 2147483647} SetId of (int u)
+
+(* How a chown ended (keyword: chown) *)
+#pub datavtype chown_outcome =
+  | Chowned                           (* the owner and group are as asked *)
+  | ChownFailed of (io_error)         (* PermissionDenied (EPERM) when the caller may not make that change, NotFound, ... *)
+
+(* chown(2): sets the owner (a user id) and the group (a group id) of the
+   file at path, each as KeepId leaves it. A symlink is followed, so the
+   file it names changes. An id is 0 to 2147483647 in the type (file_info's owner
+   is in the same range), so a negative one, which chown(2) reads as
+   "keep", cannot be written. Giving the file its own owner
+   and group is always allowed; any other change is for the superuser
+   (PermissionDenied otherwise), as the system decides. *)
+#pub fn file_chown
+  {lb:agz}{n:pos | n < 1048576}
+  (path: !$A.borrow(byte, lb, n), path_len: int n,
+   owner: id_change, group: id_change): chown_outcome
 
 (* Whether a mode has an execute bit (owner, group or others) *)
 #pub fn mode_is_executable {m:nat | m <= 4095} (mode: int m): bool
@@ -1767,6 +1799,22 @@ in
     (if kind = 0 then RegularFile() else if kind = 1 then Directory()
      else if kind = 2 then Symlink() else OtherFile()), size, mode, owner,
     FileU64(i3, i2, i1, i0), birth)
+end
+
+fn _id_take (c: id_change): @(int, int) =
+  case+ c of
+  | ~KeepId() => @(0, 0)
+  | ~SetId(u) => @(1, u)
+
+implement file_chown {lb}{n} (path, path_len, owner, group) = let
+  val cpath = _with_cpath(path, path_len)
+  val @(set_owner, owner_id) = _id_take(owner)
+  val @(set_group, group_id) = _id_take(group)
+  val r = $UNSAFE begin $extfcall(int, "_file_chown",
+    $UNSAFE.castvwtp1{ptr}(cpath), set_owner, owner_id, set_group, group_id) end
+  val () = $A.free<byte>(cpath)
+in
+  if r >= 0 then Chowned() else ChownFailed(_io_error(r))
 end
 
 implement mode_is_executable {m} (mode) =

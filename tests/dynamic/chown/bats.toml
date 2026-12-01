@@ -1,0 +1,9 @@
+[package]
+name = "chown"
+kind = "bin"
+
+[dependencies]
+"arith" = ""
+"array" = ""
+"result" = ""
+"file" = ""
