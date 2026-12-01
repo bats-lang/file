@@ -94,6 +94,17 @@ static int _file_open(const char *path, int access, int opening, int mode) {
   fd = open(path, f, mode);
   return fd >= 0 ? fd : _file_failed(errno);
 }
+/* open(2) with O_CREAT | O_EXCL (keyword: create-new): the descriptor of
+   a file this call made, or the failure (EEXIST when any name, a dangling
+   symlink included, is at path: O_EXCL follows no link). EINTR is
+   retried: an interrupted open made nothing. */
+static int _file_create_new(const char *path, int access, int mode) {
+  int f = access == 0 ? O_RDONLY : access == 1 ? O_WRONLY : O_RDWR;
+  int fd;
+  do fd = open(path, f | O_CREAT | O_EXCL, (mode_t)mode);
+  while (fd < 0 && errno == EINTR);
+  return fd >= 0 ? fd : _file_failed(errno);
+}
 /* Reads until len bytes or EOF; a failure before any byte is -errno,
    after some bytes those bytes: the next read reports it. EINTR is
    retried, as the readers of Rust do. */
@@ -718,6 +729,23 @@ end
   (path: !$A.borrow(byte, lb, n), path_len: int n,
    access: access, opening: opening, mode: int): $R.result(fd, io_error)
 
+(* How an exclusive create ended (keyword: create-new) *)
+#pub datavtype create_new_outcome =
+  | CreatedNew of (fd)                (* this call made the file, empty, and opened it *)
+  | CreateNewExists                   (* a name was at path (a file, a directory, a symlink, even a dangling one); nothing changed *)
+  | CreateNewFailed of (io_error)     (* any other failure: NotFound for a missing parent, ... *)
+
+(* open(2) with O_CREAT and O_EXCL: makes the file at path, with the
+   permission bits mode (less the umask), and opens it for access, only
+   when no name is at path; the check and the making are one step, so of
+   many processes that try the same path at once exactly one is answered
+   CreatedNew (a lock file). A symlink at path is not followed, so it is
+   CreateNewExists. *)
+#pub fn file_create_new
+  {lb:agz}{n:pos | n < 1048576}{m:nat | m <= 4095}
+  (path: !$A.borrow(byte, lb, n), path_len: int n,
+   access: access, mode: int m): create_new_outcome
+
 (* Bytes read into buf[0, k), at most len (read(2)'s contract), or
    why a read failed before any byte. *)
 #pub fn file_read
@@ -1312,6 +1340,18 @@ implement file_open {lb}{n} (path, path_len, access, opening, mode) = let
 in
   if rawfd >= 0 then $R.ok(fd_mk(rawfd))
   else $R.err(_io_error(rawfd))
+end
+
+implement file_create_new {lb}{n}{m} (path, path_len, access, mode) = let
+  val cpath = _with_cpath(path, path_len)
+  val rawfd = $UNSAFE begin $extfcall(int, "_file_create_new",
+    $UNSAFE.castvwtp1{ptr}(cpath), _access_code(access), mode) end
+  val () = $A.free<byte>(cpath)
+in
+  if rawfd >= 0 then CreatedNew(fd_mk(rawfd))
+  else (case+ _io_error(rawfd) of
+    | AlreadyExists() => CreateNewExists()
+    | e => CreateNewFailed(e))
 end
 
 implement file_read {l}{n}{o} (f, buf, len) = let
