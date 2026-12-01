@@ -1,0 +1,8 @@
+[package]
+name = "info-ext-birth-left-out"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""

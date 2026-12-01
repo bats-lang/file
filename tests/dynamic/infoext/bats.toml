@@ -1,0 +1,13 @@
+[package]
+name = "infoext"
+kind = "bin"
+
+[dependencies]
+"arith" = ""
+"array" = ""
+"builder" = ""
+"list" = ""
+"process" = ""
+"result" = ""
+"str" = ""
+"file" = ""

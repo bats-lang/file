@@ -94,6 +94,17 @@ static int _file_open(const char *path, int access, int opening, int mode) {
   fd = open(path, f, mode);
   return fd >= 0 ? fd : _file_failed(errno);
 }
+/* open(2) with O_CREAT | O_EXCL (keyword: create-new): the descriptor of
+   a file this call made, or the failure (EEXIST when any name, a dangling
+   symlink included, is at path: O_EXCL follows no link). EINTR is
+   retried: an interrupted open made nothing. */
+static int _file_create_new(const char *path, int access, int mode) {
+  int f = access == 0 ? O_RDONLY : access == 1 ? O_WRONLY : O_RDWR;
+  int fd;
+  do fd = open(path, f | O_CREAT | O_EXCL, (mode_t)mode);
+  while (fd < 0 && errno == EINTR);
+  return fd >= 0 ? fd : _file_failed(errno);
+}
 /* Reads until len bytes or EOF; a failure before any byte is -errno,
    after some bytes those bytes: the next read reports it. EINTR is
    retried, as the readers of Rust do. */
@@ -153,6 +164,19 @@ static int _file_stat_size(const char *path) {
 /* The next read of fd is at offset off from the start */
 static int _file_seek(int fd, int off) {
   return lseek(fd, (off_t)off, SEEK_SET) < 0 ? _file_failed(errno) : 0;
+}
+/* pread(2) at the 64-bit offset high * 2^31 + low (keyword: read-at): the
+   bytes read (0 at the end of the file), or the failure. EINTR is retried:
+   an interrupted pread read nothing. The offset is built in a 64-bit
+   integer, never an int; off_t must be 64 bits (a build where it is not is
+   refused here, at compile time). The position of fd is not used or moved. */
+typedef char _file_off_t_is_64_bits[sizeof(off_t) >= 8 ? 1 : -1];
+static int _file_read_at(int fd, void *buf, int len, int high, int low) {
+  off_t off = (off_t)(((long long)high << 31) | (long long)low);
+  ssize_t n;
+  do n = pread(fd, buf, (size_t)len, off);
+  while (n < 0 && errno == EINTR);
+  return n >= 0 ? (int)n : _file_failed(errno);
 }
 static int _file_fd_size(int fd) {
   struct stat st;
@@ -351,6 +375,119 @@ static int _file_lstat(const char *path, int *kind, int *size, int *mode, int *o
   *owner = (int)st.st_uid;
   return 0;
 }
+/* ---- file_info_ext (keyword: info-ext, bats-lang/file#115): lstat plus the
+   inode and the birth time. ---- */
+#include <sys/syscall.h>
+struct _file_ext {
+  int kind, size, mode, owner;
+  int ino[4];      /* the inode, 16 bits each, the most significant first */
+  int btime;       /* 0 made, 1 not reported, 2 platform has none, 3 before the epoch */
+  int sec[4];      /* birth seconds since the epoch, as ino */
+  int nsec;
+};
+static void _file_limbs(unsigned long long v, int *out) {
+  out[0] = (int)((v >> 48) & 0xffffULL);
+  out[1] = (int)((v >> 32) & 0xffffULL);
+  out[2] = (int)((v >> 16) & 0xffffULL);
+  out[3] = (int)(v & 0xffffULL);
+}
+/* The part every platform shares: the kind, size, permission bits and
+   owner of the old _file_lstat (EFBIG/EOVERFLOW when they do not fit an
+   int) and the inode as four limbs. */
+static int _file_ext_basics(struct _file_ext *o, mode_t mode, long long size,
+                            unsigned long long uid, unsigned long long ino) {
+  if (size < 0 || size > 2147483647LL) return _file_failed(EFBIG);
+  if (uid > 2147483647ULL) return _file_failed(EOVERFLOW);
+  o->kind = S_ISREG(mode) ? 0 : S_ISDIR(mode) ? 1 : S_ISLNK(mode) ? 2 : 3;
+  o->size = (int)size;
+  o->mode = (int)(mode & 07777);
+  o->owner = (int)uid;
+  _file_limbs(ino, o->ino);
+  return 0;
+}
+static void _file_ext_birth(struct _file_ext *o, long long sec, long nsec) {
+  if (sec < 0) { o->btime = 3; return; }
+  o->btime = 0;
+  _file_limbs((unsigned long long)sec, o->sec);
+  o->nsec = (int)nsec;
+}
+#if defined(__linux__) && defined(SYS_statx)
+/* statx(2)'s struct as the kernel lays it out (linux/stat.h, 256 bytes):
+   glibc declares statx only under _GNU_SOURCE, which this block cannot
+   set (it is not the first thing the C file includes), so the call is
+   made by number. */
+struct _file_statx_time { long long sec; unsigned int nsec; int reserved; };
+struct _file_statx {
+  unsigned int mask, blksize;
+  unsigned long long attributes;
+  unsigned int nlink, uid, gid;
+  unsigned short mode, spare0;
+  unsigned long long ino, size, blocks, attributes_mask;
+  struct _file_statx_time atime, btime, ctime, mtime;
+  unsigned int rdev_major, rdev_minor, dev_major, dev_minor;
+  unsigned long long spare2[14];
+};
+typedef char _file_statx_is_256_bytes[sizeof(struct _file_statx) == 256 ? 1 : -1];
+static int _file_ext_stat(const char *path, struct _file_ext *o) {
+  struct _file_statx sx;
+  struct stat st;
+  int r;
+  /* STATX_BASIC_STATS | STATX_BTIME, without following a symlink */
+  if (syscall(SYS_statx, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, 0xfffU, &sx) == 0) {
+    r = _file_ext_basics(o, (mode_t)sx.mode, (long long)sx.size, sx.uid, sx.ino);
+    if (r != 0) return r;
+    if ((sx.mask & 0x800U) != 0) _file_ext_birth(o, sx.btime.sec, (long)sx.btime.nsec);
+    else o->btime = 1;
+    return 0;
+  }
+  /* Kernels before 4.11 (ENOSYS) and sandboxes that filter the call
+     (EPERM) have no statx: lstat answers all but the birth time. */
+  if (errno != ENOSYS && errno != EPERM) return _file_failed(errno);
+  if (lstat(path, &st) != 0) return _file_failed(errno);
+  r = _file_ext_basics(o, st.st_mode, (long long)st.st_size, (unsigned long long)st.st_uid,
+                       (unsigned long long)st.st_ino);
+  if (r != 0) return r;
+  o->btime = 1;
+  return 0;
+}
+#else
+static int _file_ext_stat(const char *path, struct _file_ext *o) {
+  struct stat st;
+  int r;
+  if (lstat(path, &st) != 0) return _file_failed(errno);
+  r = _file_ext_basics(o, st.st_mode, (long long)st.st_size, (unsigned long long)st.st_uid,
+                       (unsigned long long)st.st_ino);
+  if (r != 0) return r;
+#if defined(__APPLE__)
+  _file_ext_birth(o, (long long)st.st_birthtimespec.tv_sec, (long)st.st_birthtimespec.tv_nsec);
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+  _file_ext_birth(o, (long long)st.st_birthtim.tv_sec, (long)st.st_birthtim.tv_nsec);
+#else
+  o->btime = 2;
+#endif
+  return 0;
+}
+#endif
+/* lstat(2) as _file_lstat, plus the inode (four 16-bit limbs, the most
+   significant first) and the birth time: 0 or the failure, the birth
+   time in btime (0 made, 1 the system or file system did not report it,
+   2 the platform has none, 3 before the epoch), its seconds as four
+   limbs and its nanoseconds (under 10^9). */
+static int _file_info_ext(const char *path, int *kind, int *size, int *mode, int *owner,
+                          int *i3, int *i2, int *i1, int *i0,
+                          int *btime, int *s3, int *s2, int *s1, int *s0, int *nsec) {
+  struct _file_ext o;
+  int r;
+  memset(&o, 0, sizeof o);
+  r = _file_ext_stat(path, &o);
+  if (r != 0) return r;
+  *kind = o.kind; *size = o.size; *mode = o.mode; *owner = o.owner;
+  *i3 = o.ino[0]; *i2 = o.ino[1]; *i1 = o.ino[2]; *i0 = o.ino[3];
+  *btime = o.btime;
+  *s3 = o.sec[0]; *s2 = o.sec[1]; *s1 = o.sec[2]; *s0 = o.sec[3];
+  *nsec = o.nsec;
+  return 0;
+}
 /* Whether the directory at path (not a symlink to one) has no entry
    but . and ..: 1 empty, 0 has entries, 2 not a directory, or the
    failure. */
@@ -535,6 +672,14 @@ static int _file_remove_tree(const char *path, int *removed, int *kept, int *mou
   *removed = t.removed; *kept = t.kept; *mounts = t.mounts; *first = t.first;
   return 0;
 }
+/* chown(2) (keyword: chown): 0, or the failure. A flag of 0 leaves that
+   id as it is (chown's (uid_t)-1, which the caller never writes as a
+   number), else the id given is set. The path's symlink is followed. */
+static int _file_chown(const char *path, int set_owner, int owner, int set_group, int group) {
+  uid_t u = set_owner ? (uid_t)owner : (uid_t)-1;
+  gid_t g = set_group ? (gid_t)group : (gid_t)-1;
+  return chown(path, u, g) == 0 ? 0 : _file_failed(errno);
+}
 #endif
 %}
 end
@@ -621,6 +766,23 @@ end
   (path: !$A.borrow(byte, lb, n), path_len: int n,
    access: access, opening: opening, mode: int): $R.result(fd, io_error)
 
+(* How an exclusive create ended (keyword: create-new) *)
+#pub datavtype create_new_outcome =
+  | CreatedNew of (fd)                (* this call made the file, empty, and opened it *)
+  | CreateNewExists                   (* a name was at path (a file, a directory, a symlink, even a dangling one); nothing changed *)
+  | CreateNewFailed of (io_error)     (* any other failure: NotFound for a missing parent, ... *)
+
+(* open(2) with O_CREAT and O_EXCL: makes the file at path, with the
+   permission bits mode (less the umask), and opens it for access, only
+   when no name is at path; the check and the making are one step, so of
+   many processes that try the same path at once exactly one is answered
+   CreatedNew (a lock file). A symlink at path is not followed, so it is
+   CreateNewExists. *)
+#pub fn file_create_new
+  {lb:agz}{n:pos | n < 1048576}{m:nat | m <= 4095}
+  (path: !$A.borrow(byte, lb, n), path_len: int n,
+   access: access, mode: int m): create_new_outcome
+
 (* Bytes read into buf[0, k), at most len (read(2)'s contract), or
    why a read failed before any byte. *)
 #pub fn file_read
@@ -666,6 +828,26 @@ end
    the copy starts (fd_size), to dst; the number copied (less when src
    ends early), or why a read or write failed. *)
 #pub fn fd_copy(src: !fd, dst: !fd): $R.result([c:nat] int c, io_error)
+
+(* How a positional read ended (keyword: read-at) *)
+#pub datavtype read_at_outcome(n: int) =
+  | {k:pos | k <= n} ReadAtSome(n) of (int k)   (* buf[0, k) is the file's bytes from the offset *)
+  | ReadAtEnd(n) of ()                          (* the offset is at or past the end of the file: no byte *)
+  | ReadAtFailed(n) of (io_error)
+
+(* pread(2): at most len bytes of f from the offset high * 2^31 + low
+   (each half under 2^31, so the offset is under 2^62 and no int holds it),
+   into buf[0, k), k at most len as read(2) (a short read is not the end:
+   ReadAtEnd is only a read of no byte). The position of f is not used and
+   not moved, so reads at different offsets of one descriptor do not
+   disturb each other. It is the read of a file that is not a stream: a
+   regular file, a block device, and /proc/<pid>/mem on Linux (where the
+   offset is the address read in the process). A descriptor that cannot
+   seek (a pipe, a socket) answers ReadAtFailed. *)
+#pub fn file_read_at
+  {l:agz}{n:pos}{o:addr}{high,low:nat | high <= 2147483647; low <= 2147483647}
+  (f: !fd, buf: !$A.arrx(byte, l, n, o), len: int n, high: int high, low: int low)
+  : read_at_outcome(n)
 
 (* ============================================================
    Advisory locks
@@ -895,6 +1077,57 @@ end
 #pub fn file_info
   {lb:agz}{n:pos | n < 1048576}
   (path: !$A.borrow(byte, lb, n), path_len: int n): file_info_outcome
+
+(* ---- file_info_ext (keyword: info-ext, bats-lang/file#115) ---- *)
+
+(* An unsigned 64-bit number as four 16-bit limbs, the most significant
+   first (an int holds 31 bits) *)
+#pub datavtype file_u64 =
+  | {a,b,c,d:nat | a < 65536; b < 65536; c < 65536; d < 65536}
+    FileU64 of (int a, int b, int c, int d)
+
+(* When a file was made. Each case a platform or a file system gives is
+   a constructor of its own: no time is ever 0 for "unknown". *)
+#pub datavtype file_birth =
+  | {ns:nat | ns < 1000000000} BirthTime of (file_u64, int ns)  (* seconds since the epoch, nanoseconds *)
+  | BirthNotReported                  (* the system or the file system gave none for this file *)
+  | BirthNotOnPlatform                (* this platform's stat has no birth time *)
+  | BirthBeforeEpoch                  (* a time before 1970, which the seconds do not hold *)
+
+(* file_info and the file's inode (stat's st_ino, with the device the
+   number of a file on this system) and birth time (statx's btime on
+   Linux, st_birthtime on macOS, FreeBSD and NetBSD) *)
+#pub datavtype file_info_ext_outcome =
+  | {s,m,o:nat | m <= 4095} FileInfoExt of (file_kind, int s, int m, int o, file_u64, file_birth)
+  | FileInfoExtFailed of (io_error)   (* FileTooLarge for a size or an owner past an int *)
+
+#pub fn file_info_ext
+  {lb:agz}{n:pos | n < 1048576}
+  (path: !$A.borrow(byte, lb, n), path_len: int n): file_info_ext_outcome
+
+(* An id (a user's or a group's) for chown to set, or to leave as it is
+   (keyword: chown): what chown(2) writes as -1 is KeepId, not a number.
+   Linear, as every constructor with data is here: file_chown consumes it. *)
+#pub datavtype id_change =
+  | KeepId
+  | {u:nat | u <= 2147483647} SetId of (int u)
+
+(* How a chown ended (keyword: chown) *)
+#pub datavtype chown_outcome =
+  | Chowned                           (* the owner and group are as asked *)
+  | ChownFailed of (io_error)         (* PermissionDenied (EPERM) when the caller may not make that change, NotFound, ... *)
+
+(* chown(2): sets the owner (a user id) and the group (a group id) of the
+   file at path, each as KeepId leaves it. A symlink is followed, so the
+   file it names changes. An id is 0 to 2147483647 in the type (file_info's owner
+   is in the same range), so a negative one, which chown(2) reads as
+   "keep", cannot be written. Giving the file its own owner
+   and group is always allowed; any other change is for the superuser
+   (PermissionDenied otherwise), as the system decides. *)
+#pub fn file_chown
+  {lb:agz}{n:pos | n < 1048576}
+  (path: !$A.borrow(byte, lb, n), path_len: int n,
+   owner: id_change, group: id_change): chown_outcome
 
 (* Whether a mode has an execute bit (owner, group or others) *)
 #pub fn mode_is_executable {m:nat | m <= 4095} (mode: int m): bool
@@ -1227,6 +1460,18 @@ in
   else $R.err(_io_error(rawfd))
 end
 
+implement file_create_new {lb}{n}{m} (path, path_len, access, mode) = let
+  val cpath = _with_cpath(path, path_len)
+  val rawfd = $UNSAFE begin $extfcall(int, "_file_create_new",
+    $UNSAFE.castvwtp1{ptr}(cpath), _access_code(access), mode) end
+  val () = $A.free<byte>(cpath)
+in
+  if rawfd >= 0 then CreatedNew(fd_mk(rawfd))
+  else (case+ _io_error(rawfd) of
+    | AlreadyExists() => CreateNewExists()
+    | e => CreateNewFailed(e))
+end
+
 implement file_read {l}{n}{o} (f, buf, len) = let
   val+ @fd_mk(rawfd) = f
   val r = $UNSAFE begin $extfcall([k:int | k <= n] int k, "_file_read", rawfd,
@@ -1262,6 +1507,17 @@ implement file_write_outcome {lb}{n} (f, buf, len) = let
     $UNSAFE.castvwtp1{ptr}(buf), len) end
   prval () = fold@(f)
 in _write_outcome_of(r, len) end
+
+implement file_read_at {l}{n}{o}{high,low} (f, buf, len, high, low) = let
+  val+ @fd_mk(rawfd) = f
+  val r = $UNSAFE begin $extfcall([k:int | k <= n] int k, "_file_read_at", rawfd,
+    $UNSAFE.castvwtp1{ptr}(buf), len, high, low) end
+  prval () = fold@(f)
+in
+  if r > 0 then ReadAtSome(r)
+  else if r = 0 then ReadAtEnd()
+  else ReadAtFailed(_io_error(r))
+end
 
 implement file_close(f) = let
   val+ ~fd_mk(rawfd) = f
@@ -1567,6 +1823,66 @@ in
   else FileInfo(
     (if kind = 0 then RegularFile() else if kind = 1 then Directory()
      else if kind = 2 then Symlink() else OtherFile()), size, mode, owner)
+end
+
+fn _birth_of {a,b,c,d:nat | a < 65536; b < 65536; c < 65536; d < 65536}{ns:nat | ns < 1000000000}
+  (code: int, s3: int a, s2: int b, s1: int c, s0: int d, nsec: int ns): file_birth =
+  case+ code of
+  | 0 => BirthTime(FileU64(s3, s2, s1, s0), nsec)
+  | 1 => BirthNotReported()
+  | 2 => BirthNotOnPlatform()
+  | _ => BirthBeforeEpoch()
+
+implement file_info_ext {lb}{n} (path, path_len) = let
+  val cpath = _with_cpath(path, path_len)
+  var kind: int = 0
+  var size: [s:nat] int s = 0
+  var mode: [m:nat | m <= 4095] int m = 0
+  var owner: [o:nat] int o = 0
+  var i3: [a:nat | a < 65536] int a = 0
+  var i2: [a:nat | a < 65536] int a = 0
+  var i1: [a:nat | a < 65536] int a = 0
+  var i0: [a:nat | a < 65536] int a = 0
+  var btime: int = 0
+  var s3: [a:nat | a < 65536] int a = 0
+  var s2: [a:nat | a < 65536] int a = 0
+  var s1: [a:nat | a < 65536] int a = 0
+  var s0: [a:nat | a < 65536] int a = 0
+  var nsec: [ns:nat | ns < 1000000000] int ns = 0
+  val r = $UNSAFE begin $extfcall(int, "_file_info_ext",
+    $UNSAFE.castvwtp1{ptr}(cpath), addr@kind, addr@size, addr@mode, addr@owner,
+    addr@i3, addr@i2, addr@i1, addr@i0,
+    addr@btime, addr@s3, addr@s2, addr@s1, addr@s0, addr@nsec) end
+  val () = $A.free<byte>(cpath)
+  val birth = _birth_of(btime, s3, s2, s1, s0, nsec)
+in
+  if r < 0 then let
+    val () = (case+ birth of
+      | ~BirthTime(t, _) => (case+ t of ~FileU64(_, _, _, _) => ())
+      | ~BirthNotReported() => ()
+      | ~BirthNotOnPlatform() => ()
+      | ~BirthBeforeEpoch() => ())
+  in FileInfoExtFailed(_io_error(r)) end
+  else FileInfoExt(
+    (if kind = 0 then RegularFile() else if kind = 1 then Directory()
+     else if kind = 2 then Symlink() else OtherFile()), size, mode, owner,
+    FileU64(i3, i2, i1, i0), birth)
+end
+
+fn _id_take (c: id_change): @(int, int) =
+  case+ c of
+  | ~KeepId() => @(0, 0)
+  | ~SetId(u) => @(1, u)
+
+implement file_chown {lb}{n} (path, path_len, owner, group) = let
+  val cpath = _with_cpath(path, path_len)
+  val @(set_owner, owner_id) = _id_take(owner)
+  val @(set_group, group_id) = _id_take(group)
+  val r = $UNSAFE begin $extfcall(int, "_file_chown",
+    $UNSAFE.castvwtp1{ptr}(cpath), set_owner, owner_id, set_group, group_id) end
+  val () = $A.free<byte>(cpath)
+in
+  if r >= 0 then Chowned() else ChownFailed(_io_error(r))
 end
 
 implement mode_is_executable {m} (mode) =
