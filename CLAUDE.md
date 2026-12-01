@@ -119,3 +119,29 @@ build without the refusal cannot delete a real file (the pull request says how).
 tested: a bind mount on the same device (not detected, as above). Rejected in `tests/static/reject` (`remove-empty-path`, `temp-directory-small-buffer`,
 `read-link-index-past-buffer`, `make-directories-mode-past-bits`, `remove-tree-left-some-left-out`,
 `rename-outcome-dropped`), with `accept/remove-rename-use` as the control.
+
+## chown (keyword: chown, bats-lang/file#117)
+
+`file_chown(path, path_len, owner, group)` is chown(2) (for quire#1194): it sets the owner and the group of the
+file at path, each given as an `id_change` (linear, consumed by the call), which is `KeepId` (what chown(2) writes as `(uid_t)-1`, an id that
+stays) or `SetId(u)` with `u:nat | u <= 2147483647` (the range `file_info`'s owner is in). So "keep" is a
+constructor and never a number, and a negative or past-int id is a type error (`chown-id-negative`,
+`chown-id-past-int`). The C takes a flag for each id, so no `-1` is written anywhere. The answer is
+`chown_outcome`, linear, matched with `case+`: `Chowned`, or `ChownFailed(io_error)` decoded once by
+`_io_error` (`PermissionDenied` for EPERM, `NotFound` for a missing name or a dangling symlink, ...). A symlink
+is followed, as chown(2) does: the file it names changes; `lchown` is not added (no dependent asks for it).
+New beside the old: no existing name or type changed, nothing is deprecated. Research: POSIX chown(2) ("If
+owner or group is specified as (uid_t)-1 or (gid_t)-1, respectively, the corresponding ID of the file shall not
+be changed"; only a process with appropriate privileges may change the owner, and an unprivileged one may set
+the group only to its own groups, else EPERM), Rust's `std::os::unix::fs::chown` (`Option<u32>` for each id,
+`None` as -1) and Go's `os.Chown` (-1 leaves as is).
+
+Added to the unsafe C block: `_file_chown`. Trusted, as for the other primitives: that the C answers what
+chown(2) answered. Tested: `tests/dynamic/chown` (valgrind, `no-leaks`) runs it in a `mkdtemp` directory, as
+the superuser or not: keeping both ids and setting the file's own owner are `Chowned` and change nothing; an
+owner other than its own is `Chowned` with the owner changed (the superuser) or `ChownFailed(PermissionDenied)`
+with the owner as it was (anyone else), each case accepting exactly those two with the state each must leave;
+a group other than the caller's is one of the same two (the package reads no group id, so a swap of owner and
+group is caught only where the owner check sees it: the superuser's run); a missing name and a dangling symlink are
+`ChownFailed(NotFound)`; a symlink to a file is followed. Rejected in `tests/static/reject`
+(`chown-outcome-left-out`, `chown-id-negative`, `chown-id-past-int`), with `accept/chown-use` as the control.
