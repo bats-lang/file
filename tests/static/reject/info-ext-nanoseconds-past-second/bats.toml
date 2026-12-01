@@ -1,0 +1,8 @@
+[package]
+name = "info-ext-nanoseconds-past-second"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""

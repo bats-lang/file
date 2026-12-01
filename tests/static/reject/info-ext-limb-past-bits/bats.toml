@@ -1,0 +1,8 @@
+[package]
+name = "info-ext-limb-past-bits"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
