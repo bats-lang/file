@@ -359,6 +359,119 @@ static int _file_lstat(const char *path, int *kind, int *size, int *mode, int *o
   *owner = (int)st.st_uid;
   return 0;
 }
+/* ---- file_info_ext (keyword: info-ext, bats-lang/file#115): lstat plus the
+   inode and the birth time. ---- */
+#include <sys/syscall.h>
+struct _file_ext {
+  int kind, size, mode, owner;
+  int ino[4];      /* the inode, 16 bits each, the most significant first */
+  int btime;       /* 0 made, 1 not reported, 2 platform has none, 3 before the epoch */
+  int sec[4];      /* birth seconds since the epoch, as ino */
+  int nsec;
+};
+static void _file_limbs(unsigned long long v, int *out) {
+  out[0] = (int)((v >> 48) & 0xffffULL);
+  out[1] = (int)((v >> 32) & 0xffffULL);
+  out[2] = (int)((v >> 16) & 0xffffULL);
+  out[3] = (int)(v & 0xffffULL);
+}
+/* The part every platform shares: the kind, size, permission bits and
+   owner of the old _file_lstat (EFBIG/EOVERFLOW when they do not fit an
+   int) and the inode as four limbs. */
+static int _file_ext_basics(struct _file_ext *o, mode_t mode, long long size,
+                            unsigned long long uid, unsigned long long ino) {
+  if (size < 0 || size > 2147483647LL) return _file_failed(EFBIG);
+  if (uid > 2147483647ULL) return _file_failed(EOVERFLOW);
+  o->kind = S_ISREG(mode) ? 0 : S_ISDIR(mode) ? 1 : S_ISLNK(mode) ? 2 : 3;
+  o->size = (int)size;
+  o->mode = (int)(mode & 07777);
+  o->owner = (int)uid;
+  _file_limbs(ino, o->ino);
+  return 0;
+}
+static void _file_ext_birth(struct _file_ext *o, long long sec, long nsec) {
+  if (sec < 0) { o->btime = 3; return; }
+  o->btime = 0;
+  _file_limbs((unsigned long long)sec, o->sec);
+  o->nsec = (int)nsec;
+}
+#if defined(__linux__) && defined(SYS_statx)
+/* statx(2)'s struct as the kernel lays it out (linux/stat.h, 256 bytes):
+   glibc declares statx only under _GNU_SOURCE, which this block cannot
+   set (it is not the first thing the C file includes), so the call is
+   made by number. */
+struct _file_statx_time { long long sec; unsigned int nsec; int reserved; };
+struct _file_statx {
+  unsigned int mask, blksize;
+  unsigned long long attributes;
+  unsigned int nlink, uid, gid;
+  unsigned short mode, spare0;
+  unsigned long long ino, size, blocks, attributes_mask;
+  struct _file_statx_time atime, btime, ctime, mtime;
+  unsigned int rdev_major, rdev_minor, dev_major, dev_minor;
+  unsigned long long spare2[14];
+};
+typedef char _file_statx_is_256_bytes[sizeof(struct _file_statx) == 256 ? 1 : -1];
+static int _file_ext_stat(const char *path, struct _file_ext *o) {
+  struct _file_statx sx;
+  struct stat st;
+  int r;
+  /* STATX_BASIC_STATS | STATX_BTIME, without following a symlink */
+  if (syscall(SYS_statx, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, 0xfffU, &sx) == 0) {
+    r = _file_ext_basics(o, (mode_t)sx.mode, (long long)sx.size, sx.uid, sx.ino);
+    if (r != 0) return r;
+    if ((sx.mask & 0x800U) != 0) _file_ext_birth(o, sx.btime.sec, (long)sx.btime.nsec);
+    else o->btime = 1;
+    return 0;
+  }
+  /* Kernels before 4.11 (ENOSYS) and sandboxes that filter the call
+     (EPERM) have no statx: lstat answers all but the birth time. */
+  if (errno != ENOSYS && errno != EPERM) return _file_failed(errno);
+  if (lstat(path, &st) != 0) return _file_failed(errno);
+  r = _file_ext_basics(o, st.st_mode, (long long)st.st_size, (unsigned long long)st.st_uid,
+                       (unsigned long long)st.st_ino);
+  if (r != 0) return r;
+  o->btime = 1;
+  return 0;
+}
+#else
+static int _file_ext_stat(const char *path, struct _file_ext *o) {
+  struct stat st;
+  int r;
+  if (lstat(path, &st) != 0) return _file_failed(errno);
+  r = _file_ext_basics(o, st.st_mode, (long long)st.st_size, (unsigned long long)st.st_uid,
+                       (unsigned long long)st.st_ino);
+  if (r != 0) return r;
+#if defined(__APPLE__)
+  _file_ext_birth(o, (long long)st.st_birthtimespec.tv_sec, (long)st.st_birthtimespec.tv_nsec);
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+  _file_ext_birth(o, (long long)st.st_birthtim.tv_sec, (long)st.st_birthtim.tv_nsec);
+#else
+  o->btime = 2;
+#endif
+  return 0;
+}
+#endif
+/* lstat(2) as _file_lstat, plus the inode (four 16-bit limbs, the most
+   significant first) and the birth time: 0 or the failure, the birth
+   time in btime (0 made, 1 the system or file system did not report it,
+   2 the platform has none, 3 before the epoch), its seconds as four
+   limbs and its nanoseconds (under 10^9). */
+static int _file_info_ext(const char *path, int *kind, int *size, int *mode, int *owner,
+                          int *i3, int *i2, int *i1, int *i0,
+                          int *btime, int *s3, int *s2, int *s1, int *s0, int *nsec) {
+  struct _file_ext o;
+  int r;
+  memset(&o, 0, sizeof o);
+  r = _file_ext_stat(path, &o);
+  if (r != 0) return r;
+  *kind = o.kind; *size = o.size; *mode = o.mode; *owner = o.owner;
+  *i3 = o.ino[0]; *i2 = o.ino[1]; *i1 = o.ino[2]; *i0 = o.ino[3];
+  *btime = o.btime;
+  *s3 = o.sec[0]; *s2 = o.sec[1]; *s1 = o.sec[2]; *s0 = o.sec[3];
+  *nsec = o.nsec;
+  return 0;
+}
 /* Whether the directory at path (not a symlink to one) has no entry
    but . and ..: 1 empty, 0 has entries, 2 not a directory, or the
    failure. */
@@ -922,6 +1035,33 @@ end
 #pub fn file_info
   {lb:agz}{n:pos | n < 1048576}
   (path: !$A.borrow(byte, lb, n), path_len: int n): file_info_outcome
+
+(* ---- file_info_ext (keyword: info-ext, bats-lang/file#115) ---- *)
+
+(* An unsigned 64-bit number as four 16-bit limbs, the most significant
+   first (an int holds 31 bits) *)
+#pub datavtype file_u64 =
+  | {a,b,c,d:nat | a < 65536; b < 65536; c < 65536; d < 65536}
+    FileU64 of (int a, int b, int c, int d)
+
+(* When a file was made. Each case a platform or a file system gives is
+   a constructor of its own: no time is ever 0 for "unknown". *)
+#pub datavtype file_birth =
+  | {ns:nat | ns < 1000000000} BirthTime of (file_u64, int ns)  (* seconds since the epoch, nanoseconds *)
+  | BirthNotReported                  (* the system or the file system gave none for this file *)
+  | BirthNotOnPlatform                (* this platform's stat has no birth time *)
+  | BirthBeforeEpoch                  (* a time before 1970, which the seconds do not hold *)
+
+(* file_info and the file's inode (stat's st_ino, with the device the
+   number of a file on this system) and birth time (statx's btime on
+   Linux, st_birthtime on macOS, FreeBSD and NetBSD) *)
+#pub datavtype file_info_ext_outcome =
+  | {s,m,o:nat | m <= 4095} FileInfoExt of (file_kind, int s, int m, int o, file_u64, file_birth)
+  | FileInfoExtFailed of (io_error)   (* FileTooLarge for a size or an owner past an int *)
+
+#pub fn file_info_ext
+  {lb:agz}{n:pos | n < 1048576}
+  (path: !$A.borrow(byte, lb, n), path_len: int n): file_info_ext_outcome
 
 (* Whether a mode has an execute bit (owner, group or others) *)
 #pub fn mode_is_executable {m:nat | m <= 4095} (mode: int m): bool
@@ -1583,6 +1723,50 @@ in
   else FileInfo(
     (if kind = 0 then RegularFile() else if kind = 1 then Directory()
      else if kind = 2 then Symlink() else OtherFile()), size, mode, owner)
+end
+
+fn _birth_of {a,b,c,d:nat | a < 65536; b < 65536; c < 65536; d < 65536}{ns:nat | ns < 1000000000}
+  (code: int, s3: int a, s2: int b, s1: int c, s0: int d, nsec: int ns): file_birth =
+  case+ code of
+  | 0 => BirthTime(FileU64(s3, s2, s1, s0), nsec)
+  | 1 => BirthNotReported()
+  | 2 => BirthNotOnPlatform()
+  | _ => BirthBeforeEpoch()
+
+implement file_info_ext {lb}{n} (path, path_len) = let
+  val cpath = _with_cpath(path, path_len)
+  var kind: int = 0
+  var size: [s:nat] int s = 0
+  var mode: [m:nat | m <= 4095] int m = 0
+  var owner: [o:nat] int o = 0
+  var i3: [a:nat | a < 65536] int a = 0
+  var i2: [a:nat | a < 65536] int a = 0
+  var i1: [a:nat | a < 65536] int a = 0
+  var i0: [a:nat | a < 65536] int a = 0
+  var btime: int = 0
+  var s3: [a:nat | a < 65536] int a = 0
+  var s2: [a:nat | a < 65536] int a = 0
+  var s1: [a:nat | a < 65536] int a = 0
+  var s0: [a:nat | a < 65536] int a = 0
+  var nsec: [ns:nat | ns < 1000000000] int ns = 0
+  val r = $UNSAFE begin $extfcall(int, "_file_info_ext",
+    $UNSAFE.castvwtp1{ptr}(cpath), addr@kind, addr@size, addr@mode, addr@owner,
+    addr@i3, addr@i2, addr@i1, addr@i0,
+    addr@btime, addr@s3, addr@s2, addr@s1, addr@s0, addr@nsec) end
+  val () = $A.free<byte>(cpath)
+  val birth = _birth_of(btime, s3, s2, s1, s0, nsec)
+in
+  if r < 0 then let
+    val () = (case+ birth of
+      | ~BirthTime(t, _) => (case+ t of ~FileU64(_, _, _, _) => ())
+      | ~BirthNotReported() => ()
+      | ~BirthNotOnPlatform() => ()
+      | ~BirthBeforeEpoch() => ())
+  in FileInfoExtFailed(_io_error(r)) end
+  else FileInfoExt(
+    (if kind = 0 then RegularFile() else if kind = 1 then Directory()
+     else if kind = 2 then Symlink() else OtherFile()), size, mode, owner,
+    FileU64(i3, i2, i1, i0), birth)
 end
 
 implement mode_is_executable {m} (mode) =

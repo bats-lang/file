@@ -64,6 +64,44 @@ the pull request.
 functions (removal: #81) are kept with their types, marked deprecated by a one-line
 comment, and called by `tests/dynamic/buffered` and `tests/dynamic/closeflush`.
 
+## Inode and birth time: file_info_ext (keyword: info-ext, bats-lang/file#115)
+
+`file_info_ext(path, path_len)` is `file_info` plus the file's inode and birth time (for quire#1194's ring),
+beside it: `file_info` and `file_info_outcome` keep their types, nothing is deprecated, and `tests/dynamic/infoext`
+compares the two. It answers `file_info_ext_outcome` (linear, matched with `case+`): `FileInfoExt(kind, size,
+mode, owner, inode, birth)` or `FileInfoExtFailed(io_error)` (decoded once by `_io_error`; `FileTooLarge` for a
+size or an owner past an int, as `file_info`). A symlink is described, not followed (lstat; statx with
+`AT_SYMLINK_NOFOLLOW`).
+
+An int holds 31 bits, and an inode (st_ino) and the seconds of a time are 64, so each is a `file_u64`: four 16-bit
+limbs, the most significant first, each `< 65536` in the type (`FileU64`). The birth is a `file_birth` with a
+constructor for each case, never a 0 for "unknown": `BirthTime(seconds, nanoseconds)` (nanoseconds under 10^9 in
+the type), `BirthNotReported` (the system or the file system gave none for this file: statx's mask lacks
+`STATX_BTIME`, or the kernel has no statx), `BirthNotOnPlatform` (this platform's stat has no birth time) and
+`BirthBeforeEpoch` (seconds below 0, which the unsigned limbs do not hold).
+
+Added to the unsafe C block, in one region before `_file_dir_empty`: `_file_info_ext` (with `_file_ext_stat`,
+`_file_ext_basics`, `_file_ext_birth`, `_file_limbs`). On Linux it is one `statx(2)` (`STATX_BASIC_STATS |
+STATX_BTIME`), so the size, owner, inode and birth time are of one instant; glibc declares statx only under
+`_GNU_SOURCE`, which the block cannot set, so the call is made by `syscall(SYS_statx)` with a local copy of the
+kernel's 256-byte struct (a compile-time size check pins it); ENOSYS and EPERM (a kernel before 4.11, a sandbox's
+filter) fall back to lstat with `BirthNotReported`. macOS reads `st_birthtimespec`, FreeBSD and NetBSD
+`st_birthtim`, every other platform `BirthNotOnPlatform`. Trusted, as for the other primitives: that the C
+reports what the kernel answered. Research: Rust's `Metadata::created` (statx's btime on Linux, an
+`Unsupported` error where there is none, not a zero time), Go's `golang.org/x/sys/unix` statx, GNU coreutils
+`stat --format=%w` ("-" when unknown), and statx(2) ("stx_mask ... STATX_BTIME ... if the file system does not
+support it the bit is not set").
+
+Tested: `tests/dynamic/infoext` (valgrind, `no-leaks`), in a `mkdtemp` directory, on real files: a regular file's
+kind, size and inode (set, the same on a second call), a second file with another inode, a directory's, a symlink
+with an inode of its own (not the target's), a rename keeping the inode and the birth time, a missing name
+`NotFound`, size, mode and owner equal to `file_info`'s, and a birth time between 2019-12-31 and 2038 that is not before the
+birth of a file made later, and a file made after a 2 second `sleep` born 1 to 4 seconds later (so the limbs are in order). The test requires `BirthTime` where it runs (Linux with a file system that has one;
+macOS); the other constructors are covered by the static fixtures, since a file system without a birth time
+cannot be made by the test. Only Linux was run for this change: the macOS and BSD branches are not run here.
+Rejected in `tests/static/reject` (`info-ext-birth-left-out`, `info-ext-outcome-dropped`, `info-ext-limb-past-bits`,
+`info-ext-nanoseconds-past-second`), with `accept/info-ext-use` as the control.
+
 ## Rename, remove, links and status (keyword: remove-rename, bats-lang/file#53)
 
 So that tools need no `sh -c` (`mv`, `rm -rf`, `mkdir -p`, `ln -s`, `readlink`, `test -d`):
