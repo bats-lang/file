@@ -1,0 +1,8 @@
+[package]
+name = "write-outcome-partial-of-all"
+kind = "lib"
+
+[dependencies]
+"array" = ""
+"file" = ""
+"result" = ""
